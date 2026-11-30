@@ -899,7 +899,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 			final var errContainer = parent.get("err");
 			if (errContainer != null) {
 				try {
-					final var err = this.objectMapper.readValue(errContainer.toString(), Err.class);
+					final var err = this.objectMapper.treeToValue(errContainer, Err.class);
 					final var transactionId = err.getTransactionId();
 					var handled = false;
 
@@ -973,7 +973,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 			final var wcContainer = parent.get("welcome");
 			if (wcContainer != null) {
 				try {
-					final var welcome = this.objectMapper.readValue(wcContainer.toString(), Welcome.class);
+					final var welcome = this.objectMapper.treeToValue(wcContainer, Welcome.class);
 					WorterbuchClientImpl.log.info("Received welcome message.");
 					final var onWelcome = this.onWelcome.getAndSet(null);
 					if (onWelcome != null) {
@@ -1052,9 +1052,9 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 				final var childrenContainer = lsContainer.get("children");
 
 				try {
-					final var children = this.objectMapper.readValue(childrenContainer.toString(),
-							new TypeReference<List<String>>() {
-							});
+					final List<String> children = this.objectMapper.treeToValue(childrenContainer,
+							this.objectMapper.getTypeFactory().constructType(new TypeReference<List<String>>() {
+							}));
 
 					if (pendingLs != null) {
 						pendingLs.callback().complete(new Ok<>(children));
@@ -1093,7 +1093,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 			if (valueContainer != null) {
 				final var kvpType = typeFactory.constructType(pendingGet.type());
 				try {
-					final var value = this.objectMapper.<T>readValue(valueContainer.toString(), kvpType);
+					final var value = this.objectMapper.<T>treeToValue(valueContainer, kvpType);
 					pendingGet.callback().complete(new Ok<>(value));
 				} catch (final JsonProcessingException e) {
 					WorterbuchClientImpl.log.error("Could not deserialize JSON '{}': {}", valueContainer,
@@ -1112,8 +1112,8 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 			if (valueContainer != null) {
 				final var kvpType = typeFactory.constructType(pendingCGet.type());
 				try {
-					final var value = this.objectMapper.<T>readValue(valueContainer.toString(), kvpType);
-					final var version = this.objectMapper.readValue(versionContainer.toString(), Long.class);
+					final var value = this.objectMapper.<T>treeToValue(valueContainer, kvpType);
+					final var version = this.objectMapper.treeToValue(versionContainer, Long.class);
 					pendingCGet.callback().complete(new Ok<>(new Tuple<>(value, version)));
 				} catch (final JsonProcessingException e) {
 					WorterbuchClientImpl.log.error("Could not deserialize JSON '{}': {}", valueContainer,
@@ -1136,7 +1136,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 				} else {
 					final var kvpType = typeFactory.constructType(pendingDelete.type());
 					try {
-						final var value = this.objectMapper.<T>readValue(deletedContainer.toString(), kvpType);
+						final var value = this.objectMapper.<T>treeToValue(deletedContainer, kvpType);
 						pendingDelete.callback().complete(new Ok<>(value));
 					} catch (final JsonProcessingException e) {
 						WorterbuchClientImpl.log.error("Could not deserialize JSON '{}': {}", deletedContainer,
@@ -1156,7 +1156,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 			final var kvpType = typeFactory.constructType(subscription.type());
 			if (valueContainer != null) {
 				try {
-					final var value = this.objectMapper.<T>readValue(valueContainer.toString(), kvpType);
+					final var value = this.objectMapper.<T>treeToValue(valueContainer, kvpType);
 					subscription.callback().accept(Optional.ofNullable(value));
 				} catch (final JsonProcessingException e) {
 					WorterbuchClientImpl.log.error("Could not deserialize JSON '{}': {}", valueContainer,
@@ -1177,7 +1177,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 						typeFactory.constructType(pendingPGet.type()));
 				final var kvpsType = typeFactory.constructParametricType(List.class, valueType);
 				try {
-					final List<TypedKeyValuePair<T>> kvps = this.objectMapper.readValue(kvpsContainer.toString(),
+					final List<TypedKeyValuePair<T>> kvps = this.objectMapper.treeToValue(kvpsContainer,
 							kvpsType);
 					pendingPGet.callback().complete(new Ok<>(kvps));
 				} catch (final JsonProcessingException e) {
@@ -1202,7 +1202,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 							typeFactory.constructType(pendingPDelete.type()));
 					final var kvpsType = typeFactory.constructParametricType(List.class, valueType);
 					try {
-						final List<TypedKeyValuePair<T>> kvps = this.objectMapper.readValue(deletedContainer.toString(),
+						final List<TypedKeyValuePair<T>> kvps = this.objectMapper.treeToValue(deletedContainer,
 								kvpsType);
 						pendingPDelete.callback().complete(new Ok<>(kvps));
 					} catch (final JsonProcessingException e) {
@@ -1225,7 +1225,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 			final var kvpsType = typeFactory.constructParametricType(List.class, valueType);
 			if (kvpsContainer != null) {
 				try {
-					final List<TypedKeyValuePair<T>> kvps = this.objectMapper.readValue(kvpsContainer.toString(),
+					final List<TypedKeyValuePair<T>> kvps = this.objectMapper.treeToValue(kvpsContainer,
 							kvpsType);
 					final var event = new TypedPStateEvent<>(kvps, null);
 					pSubscription.callback().accept(event);
@@ -1235,7 +1235,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 				}
 			} else if (deletedContainer != null) {
 				try {
-					final List<TypedKeyValuePair<T>> kvps = this.objectMapper.readValue(deletedContainer.toString(),
+					final List<TypedKeyValuePair<T>> kvps = this.objectMapper.treeToValue(deletedContainer,
 							kvpsType);
 					final var event = new TypedPStateEvent<>(null, kvps);
 					pSubscription.callback().accept(event);
