@@ -28,6 +28,11 @@ public class Config {
 	public static final int CONNECT_TIMEOUT = Config.getIntValue("WORTERBUCH_CONNECT_TIMEOUT", 5);
 	public static final int SEND_TIMEOUT = Config.getIntValue("WORTERBUCH_SEND_TIMEOUT", 5);
 	public static final int CHANNEL_BUFFER_SIZE = Config.getIntValue("WORTERBUCH_CHANNEL_BUFFER_SIZE", 1_000);
+	/**
+	 * Maximum amount (MiB) of received but not yet processed messages before the
+	 * TCP connection is dropped. {@code <= 0} means unlimited.
+	 */
+	public static final int RECEIVE_BUFFER_LIMIT_MB = Config.getIntValue("WORTERBUCH_RECEIVE_BUFFER_LIMIT_MB", 512);
 
 	public static int getIntValue(final String key, final int defaultValue) {
 		final var stringValue = Config.getValue(key);
