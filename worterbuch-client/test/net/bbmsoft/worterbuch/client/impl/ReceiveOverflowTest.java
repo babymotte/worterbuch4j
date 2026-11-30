@@ -36,14 +36,15 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import net.bbmsoft.worterbuch.client.error.ConnectionError;
 import net.bbmsoft.worterbuch.client.error.WorterbuchException;
 
 /**
  * If the consumer falls behind by more than the receive buffer limit, the
- * connection is dropped (reported once as a read error) instead of blocking
- * the reader or growing the heap without bound. A single line larger than the
- * limit is still accepted.
+ * connection is dropped (reported once as a read error) instead of blocking the
+ * reader or growing the heap without bound. A single line larger than the limit
+ * is still accepted.
  */
 public class ReceiveOverflowTest {
 
@@ -85,6 +86,7 @@ public class ReceiveOverflowTest {
 	}
 
 	@Test
+	@SuppressFBWarnings
 	public void slowConsumerBeyondLimitDropsConnectionOnce() throws Throwable {
 
 		final var server = this.server();
