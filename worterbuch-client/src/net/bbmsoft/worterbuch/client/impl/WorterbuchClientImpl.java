@@ -14,9 +14,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -101,12 +103,25 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 				}
 			}
 		}
+
+		public synchronized void clear() {
+			this.callbacks.clear();
+			this.keys.clear();
+			this.tids.clear();
+		}
 	}
 
 	private static final Logger log = LoggerFactory.getLogger(WorterbuchClientImpl.class);
 
 	private final ClientSocket client;
+	private final BiConsumer<Integer, String> onDisconnect;
 	private final Consumer<WorterbuchException> onError;
+	/**
+	 * {@code null} while the client is open, the error all pending and future
+	 * requests are failed with once it is closed.
+	 */
+	private final AtomicReference<Throwable> closeError;
+	private volatile boolean connectionEstablished;
 	private final AtomicLong transactionId;
 	private final ObjectMapper objectMapper;
 	private final MessageSerDe messageSerde;
@@ -135,15 +150,18 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 
 	public volatile String clientId;
 
-	WorterbuchClientImpl(final ClientSocket client, final Executor exec, final Consumer<WorterbuchException> onError) {
+	WorterbuchClientImpl(final ClientSocket client, final Executor exec, final BiConsumer<Integer, String> onDisconnect,
+			final Consumer<WorterbuchException> onError) {
 
 		this.client = Objects.requireNonNull(client);
+		this.onDisconnect = Objects.requireNonNull(onDisconnect);
 		this.onError = Objects.requireNonNull(onError);
+		this.closeError = new AtomicReference<>();
 		this.transactionId = new AtomicLong();
 		this.objectMapper = new ObjectMapper();
 		this.messageSerde = new MessageSerDe(this.objectMapper);
-		this.messageSender = new MessageSender(Objects.requireNonNull(client), Objects.requireNonNull(exec),
-				Objects.requireNonNull(onError));
+		this.messageSender = new MessageSender(this.client, Objects.requireNonNull(exec),
+				e -> this.connectionLost(TcpClientSocket.CODE_WRITE_ERROR, "socket write error", e));
 
 		this.onWelcome = new AtomicReference<>();
 
@@ -167,10 +185,122 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		this.casCache = new ConcurrentHashMap<>();
 	}
 
+	/**
+	 * Closes the client. All pending requests are failed with a
+	 * {@link ConnectionError}. The onDisconnect callback is <em>not</em> invoked,
+	 * since the disconnect was requested by the user.
+	 */
 	@Override
 	public void close() {
+		this.shutdown(new ConnectionError("client closed", null));
+	}
+
+	/**
+	 * Marks the connection as fully established (i.e. the handshake completed).
+	 * Connection losses before that point are reported to the connector as a failed
+	 * connection attempt rather than to the user's onDisconnect callback.
+	 */
+	void connectionEstablished() {
+		this.connectionEstablished = true;
+	}
+
+	/**
+	 * Called by the underlying socket (or the message sender) when the connection
+	 * is lost. Closes the client, fails all pending requests and notifies the
+	 * user's onError (if there is a cause) and onDisconnect callbacks exactly once.
+	 * The callbacks are invoked on a dedicated thread so they cannot be blocked by
+	 * the client's (possibly busy or already shut down) executor.
+	 */
+	void connectionLost(final int code, final String reason, final WorterbuchException cause) {
+
+		final var error = cause != null ? cause : new ConnectionError("connection lost: " + reason, null);
+
+		if (!this.shutdown(error) || !this.connectionEstablished) {
+			return;
+		}
+
+		final var onError = this.onError;
+		final var onDisconnect = this.onDisconnect;
+
+		new Thread(() -> {
+			if (cause != null) {
+				try {
+					onError.accept(cause);
+				} catch (final Throwable th) {
+					WorterbuchClientImpl.log.error("Error in onError callback", th);
+				}
+			}
+			onDisconnect.accept(code, reason);
+		}, "worterbuch-client-disconnect").start();
+	}
+
+	/**
+	 * @return {@code true} if this call closed the client, {@code false} if it was
+	 *         already closed
+	 */
+	private boolean shutdown(final Throwable error) {
+
+		if (!this.closeError.compareAndSet(null, error)) {
+			return false;
+		}
+
 		WorterbuchClientImpl.log.info("Closing worterbuch client.");
 		this.client.close();
+		this.failPendingRequests(error);
+		this.client.executor().shutdown();
+		return true;
+	}
+
+	/**
+	 * Sends a message. Must be called <em>after</em> the corresponding pending
+	 * request has been registered so that requests issued concurrently with or
+	 * after closing the client are failed instead of hanging forever.
+	 */
+	private void sendMessage(final String json) {
+		if (this.closeError.get() == null) {
+			try {
+				this.messageSender.sendMessage(json);
+			} catch (final RejectedExecutionException e) {
+				// executor already shut down, client is closing
+			}
+		}
+
+		final var error = this.closeError.get();
+		if (error != null) {
+			this.failPendingRequests(error);
+		}
+	}
+
+	private void failPendingRequests(final Throwable error) {
+
+		final var pendingAuth = this.pendingAuth.getAndSet(null);
+		if (pendingAuth != null) {
+			pendingAuth.callback().completeExceptionally(error);
+		}
+
+		WorterbuchClientImpl.failAll(this.pendingAcks, PendingAck::callback, error);
+		WorterbuchClientImpl.failAll(this.pendingCGets, PendingCGet::callback, error);
+		WorterbuchClientImpl.failAll(this.pendingDeletes, PendingDelete::callback, error);
+		WorterbuchClientImpl.failAll(this.pendingGets, PendingGet::callback, error);
+		WorterbuchClientImpl.failAll(this.pendingLocks, PendingLock::callback, error);
+		WorterbuchClientImpl.failAll(this.pendingLss, PendingLs::callback, error);
+		WorterbuchClientImpl.failAll(this.pendingPDeletes, PendingPDelete::callback, error);
+		WorterbuchClientImpl.failAll(this.pendingPGets, PendingPGet::callback, error);
+
+		this.pendingLostLocks.clear();
+	}
+
+	/**
+	 * Removes and fails every entry. An entry is only ever removed by the thread
+	 * that completes it, so entries added concurrently are never lost.
+	 */
+	private static <P> void failAll(final Map<Long, P> pending, final Function<P, CompletableFuture<?>> callback,
+			final Throwable error) {
+		for (final var it = pending.values().iterator(); it.hasNext();) {
+			final var p = it.next();
+			it.remove();
+			callback.apply(p).completeExceptionally(error);
+		}
 	}
 
 	@Override
@@ -180,7 +310,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.setMessage(tid, key, value);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -191,7 +321,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.publishMessage(tid, key, value);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -202,7 +332,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.sPubInitMessage(tid, key);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -212,7 +342,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.sPubMessage(transactionId, value);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(transactionId, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, transactionId);
 	}
 
@@ -232,7 +362,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.getMessage(tid, key);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingGets.put(tid, new PendingGet<>(msg, fut, type));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -252,7 +382,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.pGetMessage(tid, pattern);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingPGets.put(tid, new PendingPGet<>(msg, fut, type));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -272,7 +402,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.deleteMessage(tid, key);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingDeletes.put(tid, new PendingDelete<>(msg, fut, type));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -283,7 +413,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.deleteMessage(tid, key);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingDeletes.put(tid, new PendingDelete<>(msg, fut, null));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -303,7 +433,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.pDeleteMessage(tid, pattern, false);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingPDeletes.put(tid, new PendingPDelete<>(msg, fut, type));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -314,7 +444,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.pDeleteMessage(tid, pattern, true);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingPDeletes.put(tid, new PendingPDelete<>(msg, fut, null));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		final Function<Response<List<TypedKeyValuePair<Void>>>, Response<Void>> map = r -> {
 			if (r instanceof final Error err) {
 				return new Error<>(err.err());
@@ -334,7 +464,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.lsMessage(tid, parent);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingLss.put(tid, new PendingLs(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -345,7 +475,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.pLsMessage(tid, parentPattern);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingLss.put(tid, new PendingLs(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -370,7 +500,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
 		this.subscriptions.put(tid, new Subscription<>(msg, callback, type));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -396,7 +526,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
 		this.pSubscriptions.put(tid, new PSubscription<>(msg, callback, type));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -406,7 +536,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.unsubscribeMessage(transactionId);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(transactionId, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, transactionId);
 	}
 
@@ -418,7 +548,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
 		this.lsSubscriptions.put(tid, new LsSubscription(msg, callback));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -428,7 +558,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.unsubscribeLsMessage(transactionId);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(transactionId, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, transactionId);
 	}
 
@@ -439,7 +569,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.cSetMessage(tid, key, value, version);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -459,7 +589,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.cGetMessage(tid, key);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingCGets.put(tid, new PendingCGet<>(msg, fut, type));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -524,7 +654,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.lockMessage(tid, key);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingLocks.put(tid, new PendingLock(msg, fut, key, onLockLost));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -535,7 +665,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.acquireLockMessage(tid, key);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingLocks.put(tid, new PendingLock(msg, fut, key, onLockLost));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -547,7 +677,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.releaseLockMessage(tid, key);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -703,7 +833,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.switchProtocolMessage(protoVersion);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAcks.put(tid, new PendingAck(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 
@@ -713,7 +843,7 @@ public class WorterbuchClientImpl implements WorterbuchClient {
 		final var msg = MessageBuilder.authorizationMessage(authToken);
 		final var json = this.messageSerde.serializeMessage(msg);
 		this.pendingAuth.set(new PendingAuth(msg, fut));
-		this.messageSender.sendMessage(json);
+		this.sendMessage(json);
 		return new Future<>(fut, tid);
 	}
 

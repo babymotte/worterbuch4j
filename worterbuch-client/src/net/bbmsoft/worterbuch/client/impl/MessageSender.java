@@ -30,6 +30,7 @@ public class MessageSender {
 			this.onError.accept(new ConnectionError("Could not send message", e));
 		} catch (final InterruptedException e) {
 			this.onError.accept(new ConnectionError("Interrupted while sending message", e));
+			Thread.currentThread().interrupt();
 		}
 	}
 }

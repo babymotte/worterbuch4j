@@ -19,6 +19,21 @@
 
 package net.bbmsoft.worterbuch.client.impl;
 
-public class Ref<T> {
-	public T item;
+import net.bbmsoft.worterbuch.client.error.WorterbuchException;
+
+/**
+ * Notified when a connection is lost for any reason other than the client being
+ * closed explicitly.
+ */
+@FunctionalInterface
+public interface ConnectionLostHandler {
+
+	/**
+	 * @param code   disconnect code passed on to the user's onDisconnect callback
+	 * @param reason human readable reason passed on to the user's onDisconnect
+	 *               callback
+	 * @param cause  the error that caused the connection loss, or {@code null} if
+	 *               the connection was closed regularly
+	 */
+	void connectionLost(int code, String reason, WorterbuchException cause);
 }

@@ -37,7 +37,6 @@ public class Connector {
 	private final Optional<String> authToken;
 	private final BiConsumer<Integer, String> onDisconnect;
 	private final Consumer<WorterbuchException> onError;
-	private final WrappingExecutor exec;
 
 	public Connector(final Iterable<URI> uris, final Optional<String> authToken,
 			final BiConsumer<Integer, String> onDisconnect, final Consumer<WorterbuchException> onError) {
@@ -51,10 +50,16 @@ public class Connector {
 		this.authToken = authToken;
 		this.onDisconnect = onDisconnect;
 		this.onError = onError;
-		this.exec = new WrappingExecutor(
+	}
+
+	/**
+	 * Each connection attempt gets its own executor, since closing a client (e.g.
+	 * after a failed attempt) shuts down its executor.
+	 */
+	private WrappingExecutor newExecutor() {
+		return new WrappingExecutor(
 				Executors.newSingleThreadScheduledExecutor(r -> new TracedThread(r, "worterbuch-client")),
 				this.onError);
-
 	}
 
 	public WorterbuchClient connect() throws TimeoutException, ConnectionFailed {
@@ -91,11 +96,12 @@ public class Connector {
 
 	private WorterbuchClient initWsWorterbuchClient(final URI uri, final Optional<String> authtoken) throws Throwable {
 
-		final var clientSocket = new WsClientSocket(this.exec, uri, this.onError, authtoken);
+		final var exec = this.newExecutor();
+		final var clientSocket = new WsClientSocket(exec, uri, this.onError, authtoken);
 
 		final var preConnectError = new LinkedBlockingQueue<Optional<Throwable>>();
 		final var handshakeLatch = new LinkedBlockingQueue<Optional<Throwable>>();
-		final var wb = new WorterbuchClientImpl(clientSocket, this.exec, this.onError);
+		final var wb = new WorterbuchClientImpl(clientSocket, exec, this.onDisconnect, this.onError);
 
 		wb.start(w -> this.onWelcome(w, wb, handshakeLatch));
 
@@ -107,15 +113,15 @@ public class Connector {
 			}
 		};
 
-		final Consumer<WorterbuchException> postConnectErrorHandler = e -> this.exec
-				.execute(() -> this.onError.accept(e));
+		final Consumer<WorterbuchException> postConnectErrorHandler = e -> ExecUtil.tryExecute(exec,
+				() -> this.onError.accept(e));
 
 		final var errorHandler = new AtomicReference<>(preConnectErrorHandler);
 
 		final var socket = new WebSocketAdapter() {
 			@Override
 			public void onWebSocketText(final String message) {
-				Connector.this.exec.execute(() -> {
+				ExecUtil.tryExecute(exec, () -> {
 					try {
 						wb.messageReceived(message);
 					} catch (final UnhandledCallbackException e) {
@@ -126,10 +132,7 @@ public class Connector {
 
 			@Override
 			public void onWebSocketClose(final int statusCode, final String reason) {
-				Connector.this.exec.execute(() -> {
-					wb.close();
-					Connector.this.onDisconnect.accept(statusCode, reason);
-				});
+				wb.connectionLost(statusCode, reason, null);
 			}
 
 			@Override
@@ -148,7 +151,12 @@ public class Connector {
 			}
 		};
 
-		clientSocket.open(socket);
+		try {
+			clientSocket.open(socket);
+		} catch (final Throwable e) {
+			wb.close();
+			throw e;
+		}
 
 		final var error = preConnectError.poll(Config.CONNECT_TIMEOUT, TimeUnit.SECONDS);
 		if (error == null) {
@@ -168,33 +176,40 @@ public class Connector {
 			throw handshakeError.get();
 		}
 
+		wb.connectionEstablished();
 		return wb;
 	}
 
 	private WorterbuchClient initTcpWorterbuchClient(final URI uri) throws Throwable {
 
-		final var clientSocket = new TcpClientSocket(this.exec, uri, this.onDisconnect, this.onError,
-				Config.CHANNEL_BUFFER_SIZE);
+		final var exec = this.newExecutor();
+		final var clientSocket = new TcpClientSocket(exec, uri, this.onError, Config.CHANNEL_BUFFER_SIZE);
 
 		final var handshakeLatch = new LinkedBlockingQueue<Optional<Throwable>>();
-		final var wb = new WorterbuchClientImpl(clientSocket, this.exec, this.onError);
+		final var wb = new WorterbuchClientImpl(clientSocket, exec, this.onDisconnect, this.onError);
 
 		wb.start(w -> this.onWelcome(w, wb, handshakeLatch));
 
-		clientSocket.open(msg -> wb.messageReceived(msg), Config.SEND_TIMEOUT, TimeUnit.SECONDS);
-
-		Optional<Throwable> handshakeError = null;
 		try {
-			handshakeError = handshakeLatch.poll(Config.CONNECT_TIMEOUT, TimeUnit.SECONDS);
-		} catch (final InterruptedException e) {
-			Thread.currentThread().interrupt();
-		}
-		if (handshakeError == null) {
-			throw new TimeoutException("connection attempt timed out");
-		} else if (handshakeError.isPresent()) {
-			throw handshakeError.get();
+			clientSocket.open(wb::messageReceived, wb::connectionLost, Config.SEND_TIMEOUT, TimeUnit.SECONDS);
+
+			Optional<Throwable> handshakeError = null;
+			try {
+				handshakeError = handshakeLatch.poll(Config.CONNECT_TIMEOUT, TimeUnit.SECONDS);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+			if (handshakeError == null) {
+				throw new TimeoutException("connection attempt timed out");
+			} else if (handshakeError.isPresent()) {
+				throw handshakeError.get();
+			}
+		} catch (final Throwable e) {
+			wb.close();
+			throw e;
 		}
 
+		wb.connectionEstablished();
 		return wb;
 
 	}

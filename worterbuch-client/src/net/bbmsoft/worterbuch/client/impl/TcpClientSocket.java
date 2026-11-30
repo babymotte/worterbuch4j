@@ -35,7 +35,6 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import org.slf4j.Logger;
@@ -47,27 +46,30 @@ import net.bbmsoft.worterbuch.client.error.WorterbuchException;
 
 public final class TcpClientSocket implements ClientSocket {
 
+	public static final int CODE_STREAM_CLOSED = 0;
+	public static final int CODE_INTERRUPTED = 1;
+	public static final int CODE_READ_ERROR = 2;
+	public static final int CODE_WRITE_ERROR = 3;
+
 	private final Logger log = LoggerFactory.getLogger(this.getClass());
 
 	private final URI uri;
 	private final AsynchronousSocketChannel socket;
-	private final BiConsumer<Integer, String> onDisconnect;
 	private final Consumer<WorterbuchException> onError;
 	private final LinkedBlockingQueue<String> outs;
 	private final AtomicBoolean disconnected;
 	private final ExecutorService executor;
 
-	private Thread receiveThread;
-	private Thread transmitThread;
+	private volatile ConnectionLostHandler onConnectionLost;
+	private volatile Thread receiveThread;
+	private volatile Thread transmitThread;
 
-	public TcpClientSocket(final ExecutorService executor, final URI uri,
-			final BiConsumer<Integer, String> onDisconnect, final Consumer<WorterbuchException> onError,
+	public TcpClientSocket(final ExecutorService executor, final URI uri, final Consumer<WorterbuchException> onError,
 			final int bufferSize) throws IOException {
 
 		this.executor = executor;
 		this.uri = uri;
 		this.socket = AsynchronousSocketChannel.open();
-		this.onDisconnect = onDisconnect;
 		this.onError = onError;
 		this.outs = new LinkedBlockingQueue<>(bufferSize);
 		this.disconnected = new AtomicBoolean();
@@ -77,8 +79,10 @@ public final class TcpClientSocket implements ClientSocket {
 
 	}
 
-	public void open(final MessageConsumer messageConsumer, final long writeTimeout, final TimeUnit timeoutUnit)
-			throws Throwable {
+	public void open(final MessageConsumer messageConsumer, final ConnectionLostHandler onConnectionLost,
+			final long writeTimeout, final TimeUnit timeoutUnit) throws Throwable {
+
+		this.onConnectionLost = onConnectionLost;
 
 		final var error = new SynchronousQueue<Optional<Throwable>>();
 
@@ -128,29 +132,31 @@ public final class TcpClientSocket implements ClientSocket {
 		}
 	}
 
+	/**
+	 * Enqueues a message for transmission. Never blocks longer than
+	 * {@link Config#SEND_TIMEOUT} seconds.
+	 *
+	 * @throws IOException if the socket is already disconnected or the message
+	 *                     could not be enqueued within the send timeout
+	 */
 	@Override
 	public void sendString(final String json) throws IOException, InterruptedException {
-		this.outs.put(json);
+		if (this.disconnected.get()) {
+			throw new IOException("disconnected");
+		}
+
+		if (!this.outs.offer(json, Config.SEND_TIMEOUT, TimeUnit.SECONDS)) {
+			throw new IOException("send timeout exceeded");
+		}
 	}
 
+	/**
+	 * Closes the socket without notifying the {@link ConnectionLostHandler}.
+	 */
 	@Override
 	public void close() {
-		if (this.receiveThread != null) {
-			this.receiveThread.interrupt();
-		}
-		if (this.transmitThread != null) {
-			this.transmitThread.interrupt();
-		}
-
-		try {
-			this.socket.close();
-		} catch (final IOException e) {
-			final var error = new ConnectionError("error closing socket", e);
-			final var onError = this.onError;
-			this.executor.execute(() -> onError.accept(error));
-		}
-
-		this.executor.shutdown();
+		this.disconnected.set(true);
+		this.shutdown();
 	}
 
 	@Override
@@ -158,36 +164,69 @@ public final class TcpClientSocket implements ClientSocket {
 		return this.executor;
 	}
 
+	/**
+	 * Tears down the connection and notifies the {@link ConnectionLostHandler}
+	 * exactly once, unless the socket has already been closed/disconnected.
+	 */
+	private void connectionLost(final int code, final String reason, final WorterbuchException cause) {
+
+		if (this.disconnected.getAndSet(true)) {
+			return;
+		}
+
+		this.log.debug("TCP connection lost: {}", reason);
+
+		this.shutdown();
+
+		final var handler = this.onConnectionLost;
+		if (handler != null) {
+			handler.connectionLost(code, reason, cause);
+		}
+	}
+
+	private void shutdown() {
+		final var self = Thread.currentThread();
+
+		final var rx = this.receiveThread;
+		if ((rx != null) && (rx != self)) {
+			rx.interrupt();
+		}
+		final var tx = this.transmitThread;
+		if ((tx != null) && (tx != self)) {
+			tx.interrupt();
+		}
+
+		try {
+			this.socket.close();
+		} catch (final IOException e) {
+			this.log.debug("Error closing socket: {}", e.getMessage());
+		}
+	}
+
 	private void receiveLoop(final MessageConsumer messageConsumer) {
 
 		final var buf = ByteBuffer.allocate(1024);
-		final var sb = new Ref<StringBuilder>();
-		sb.item = new StringBuilder();
-		final var errorCode = new Ref<Integer>();
-		final var message = new Ref<String>();
+		var sb = new StringBuilder();
 
-		var alreadyDisconnected = false;
-
-		main: while (!Thread.currentThread().isInterrupted() && !this.disconnected.get()) {
+		while (!this.disconnected.get()) {
 
 			buf.clear();
 
-			Integer read;
+			final int read;
 			try {
 				read = this.socket.read(buf).get();
 			} catch (final InterruptedException e) {
-				alreadyDisconnected = this.interrupted(errorCode, message, e);
-				break main;
+				this.connectionLost(TcpClientSocket.CODE_INTERRUPTED, "thread interrupted", null);
+				break;
 			} catch (final ExecutionException e) {
-				alreadyDisconnected = this.socketReadException(errorCode, message, e.getCause());
-				break main;
+				this.connectionLost(TcpClientSocket.CODE_READ_ERROR, "socket read error",
+						new ConnectionError("error reading from socket", e.getCause()));
+				break;
 			}
 
 			if (read == -1) {
-				alreadyDisconnected = this.disconnected.getAndSet(true);
-				errorCode.item = 0;
-				message.item = "stream closed";
-				break main;
+				this.connectionLost(TcpClientSocket.CODE_STREAM_CLOSED, "stream closed", null);
+				break;
 			}
 
 			var str = new String(buf.array(), 0, read, StandardCharsets.UTF_8);
@@ -195,18 +234,18 @@ public final class TcpClientSocket implements ClientSocket {
 			while (!str.isEmpty()) {
 				final var lineBreak = str.indexOf('\n');
 				if (lineBreak == -1) {
-					sb.item.append(str);
+					sb.append(str);
 					break;
 				} else {
-					sb.item.append(str.substring(0, lineBreak));
-					final var line = sb.item.toString();
-					sb.item = new StringBuilder();
+					sb.append(str.substring(0, lineBreak));
+					final var line = sb.toString();
+					sb = new StringBuilder();
 					if (!line.isBlank()) {
 						try {
 							messageConsumer.accept(line);
 						} catch (final UnhandledCallbackException e) {
 							final var onError = this.onError;
-							this.executor.execute(() -> onError.accept(e));
+							ExecUtil.tryExecute(this.executor, () -> onError.accept(e));
 						}
 					}
 					str = str.substring(lineBreak + 1);
@@ -215,120 +254,40 @@ public final class TcpClientSocket implements ClientSocket {
 		}
 
 		this.log.debug("TCP socket receiver loop closed.");
-
-		this.closed(errorCode, message, alreadyDisconnected);
 	}
 
 	private void transmitLoop(final long timeout, final TimeUnit timeoutUnit) {
 
-		final var blockSize = 1024;
-		final var buf = ByteBuffer.allocate(blockSize);
-		final var errorCode = new Ref<Integer>();
-		final var message = new Ref<String>();
+		while (!this.disconnected.get()) {
 
-		var alreadyDisconnected = false;
+			final String json;
+			try {
+				json = this.outs.take();
+			} catch (final InterruptedException e) {
+				this.connectionLost(TcpClientSocket.CODE_INTERRUPTED, "thread interrupted", null);
+				break;
+			}
 
-		main: while (!Thread.currentThread().isInterrupted() && !this.disconnected.get()) {
+			final var buf = ByteBuffer.wrap((json + "\n").getBytes(StandardCharsets.UTF_8));
 
 			try {
-				final var json = this.outs.take();
-
-				final var bytes = (json + "\n").getBytes(StandardCharsets.UTF_8);
-
-				final var fullChunks = bytes.length / blockSize;
-				final var partialChunkLen = bytes.length % blockSize;
-
-				for (var i = 0; i < fullChunks; i++) {
-					final var offset = i * blockSize;
-					final var len = blockSize;
-
-					buf.clear();
-					buf.put(bytes, offset, len);
-					buf.flip();
-					var written = 0;
-					while (written < len) {
-						try {
-							written += this.socket.write(buf).get(timeout, timeoutUnit);
-						} catch (ExecutionException | TimeoutException e) {
-							alreadyDisconnected = this.socketWriteException(errorCode, message, e);
-							break main;
-						}
-					}
-
+				while (buf.hasRemaining()) {
+					this.socket.write(buf).get(timeout, timeoutUnit);
 				}
-
-				if (partialChunkLen != 0) {
-					final var offset = fullChunks * blockSize;
-					final var len = partialChunkLen;
-
-					buf.clear();
-					buf.put(bytes, offset, len);
-					buf.flip();
-					var written = 0;
-					while (written < len) {
-						try {
-							written += this.socket.write(buf).get(timeout, timeoutUnit);
-						} catch (ExecutionException | TimeoutException e) {
-							alreadyDisconnected = this.socketWriteException(errorCode, message, e);
-							break main;
-						}
-					}
-				}
-
 			} catch (final InterruptedException e) {
-				alreadyDisconnected = this.interrupted(errorCode, message, e);
-				break main;
+				this.connectionLost(TcpClientSocket.CODE_INTERRUPTED, "thread interrupted", null);
+				break;
+			} catch (final ExecutionException e) {
+				this.connectionLost(TcpClientSocket.CODE_WRITE_ERROR, "socket write error",
+						new ConnectionError("error writing to socket", e.getCause()));
+				break;
+			} catch (final TimeoutException e) {
+				this.connectionLost(TcpClientSocket.CODE_WRITE_ERROR, "socket write error",
+						new ConnectionError("error writing to socket", e));
+				break;
 			}
 		}
 
 		this.log.debug("TCP socket transmitter loop closed.");
-
-		this.closed(errorCode, message, alreadyDisconnected);
-	}
-
-	private boolean interrupted(final Ref<Integer> errorCode, final Ref<String> message, final Throwable e) {
-		final var alreadyDisconnected = this.disconnected.getAndSet(true);
-		errorCode.item = 1;
-		message.item = "thread interrupted";
-		Thread.currentThread().interrupt();
-		return alreadyDisconnected;
-	}
-
-	private boolean socketReadException(final Ref<Integer> errorCode, final Ref<String> message, final Throwable e) {
-		final var alreadyDisconnected = this.disconnected.getAndSet(true);
-		errorCode.item = 2;
-		message.item = "socket read error";
-		final var onError = this.onError;
-		final var error = new ConnectionError("error reading from socket", e);
-		this.executor.execute(() -> onError.accept(error));
-		Thread.currentThread().interrupt();
-		return alreadyDisconnected;
-	}
-
-	private boolean socketWriteException(final Ref<Integer> errorCode, final Ref<String> message, final Throwable e) {
-		final var alreadyDisconnected = this.disconnected.getAndSet(true);
-		errorCode.item = 3;
-		message.item = "socket write error";
-		final var onError = this.onError;
-		final var error = new ConnectionError("error writing to socket", e);
-		this.executor.execute(() -> onError.accept(error));
-		Thread.currentThread().interrupt();
-		return alreadyDisconnected;
-	}
-
-	private void closed(final Ref<Integer> errorCode, final Ref<String> message, final boolean alreadyDisconnected) {
-		if (!alreadyDisconnected) {
-			final var onDisconnect = this.onDisconnect;
-			final var code = errorCode.item;
-			final var msg = message.item;
-			this.executor.execute(() -> onDisconnect.accept(code, msg));
-			try {
-				this.socket.close();
-			} catch (final IOException e) {
-				final var error = new ConnectionError("socket closed", e);
-				final var onError = this.onError;
-				this.executor.execute(() -> onError.accept(error));
-			}
-		}
 	}
 }

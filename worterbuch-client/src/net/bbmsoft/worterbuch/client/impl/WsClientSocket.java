@@ -40,7 +40,7 @@ public class WsClientSocket implements ClientSocket, WriteCallback {
 	private final WebSocketClient client;
 	private final URI uri;
 	private final Consumer<WorterbuchException> onError;
-	private Session session;
+	private volatile Session session;
 	private final Optional<String> authtoken;
 	private final ExecutorService executor;
 
@@ -68,15 +68,17 @@ public class WsClientSocket implements ClientSocket, WriteCallback {
 
 	@Override
 	public void close() {
-		this.session.close();
+		final var session = this.session;
+		if (session != null) {
+			session.close();
+		}
 		try {
 			this.client.stop();
 		} catch (final Exception e) {
 			final var error = new ConnectionError("Error closing websocket", e);
 			final var onError = this.onError;
-			this.executor.execute(() -> onError.accept(error));
+			ExecUtil.tryExecute(this.executor, () -> onError.accept(error));
 		}
-		this.executor.shutdown();
 	}
 
 	@Override
@@ -86,14 +88,19 @@ public class WsClientSocket implements ClientSocket, WriteCallback {
 
 	@Override
 	public void sendString(final String json) throws IOException {
-		this.session.getRemote().sendString(json, this);
+		final var session = this.session;
+		if ((session == null) || !session.isOpen()) {
+			throw new IOException("disconnected");
+		}
+
+		session.getRemote().sendString(json, this);
 	}
 
 	@Override
 	public void writeFailed(final Throwable x) {
 		final var error = new ConnectionError("error writing to socket", x);
 		final var onError = this.onError;
-		this.executor.execute(() -> onError.accept(error));
+		ExecUtil.tryExecute(this.executor, () -> onError.accept(error));
 	}
 
 	@Override
